@@ -334,10 +334,19 @@ function shouldWake(lastUserTime) {
 
 function parseTimelineTimestamp(value) {
   const text = String(value || "");
-  const match = text.match(/（?\s*(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[ T]?)(\d{1,2})[:：](\d{2})/);
-  if (!match) return null;
-  const [, yyyy, , month, day, hour, minute] = match;
-  return zonedWallTimeToDate({ year: yyyy, month, day, hour, minute }, TIME_ZONE);
+  // 四位年: 2026-08-27 20:02
+  let match = text.match(/（?\s*(\d{4})([-/])(\d{1,2})\2(\d{1,2})(?:[ T]?)(\d{1,2})[:：](\d{2})/);
+  if (match) {
+    const [, yyyy, , month, day, hour, minute] = match;
+    return zonedWallTimeToDate({ year: yyyy, month, day, hour, minute }, TIME_ZONE);
+  }
+  // 两位年: Kelivo「追加当前时间」= <current_time>Thu 26-08-27 20:02:09</current_time>
+  match = text.match(/(\d{2})-(\d{2})-(\d{2})[ T](\d{1,2})[:：](\d{2})/);
+  if (match) {
+    const [, yy, month, day, hour, minute] = match;
+    return zonedWallTimeToDate({ year: "20" + yy, month, day, hour, minute }, TIME_ZONE);
+  }
+  return null;
 }
 
 function getLastUserTime(messages) {
