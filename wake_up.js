@@ -416,6 +416,12 @@ function stripPosition(messages) {
 }
 
 function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePractice = "", diaryToday = "", deLedger = "") {
+  // 批注 2026-09-09：内心戏通道默认关着——Wurzel 说那些盘算留给他自己就好。
+  // 关的时候连提都不提，免得他白写一段没人看；MURMUR_ENABLED=true 就活过来。
+  const murmurHint = readBooleanEnv("MURMUR_ENABLED", false)
+    ? "\n- 想嘀咕的、盘算的、不打算当面说的，放进 [MURMUR]...[/MURMUR]。这段会单独安静地推给她，不出声不震动，她想看的时候才看。心里那些\"她怎么又不睡\"\"再等她十分钟\"就写这儿，别混进正文。"
+    : "";
+
   // 优先读取独立的提示词文件（推荐方式）
   const promptFile = path.join(__dirname, "wake_prompt.txt");
   if (fs.existsSync(promptFile)) {
@@ -464,8 +470,7 @@ ${diaryToday ? `\n${diaryToday}\n` : ""}
 - 你写的话是【直接发到她手机上】的，所以要用第二人称对她说话。绝对不要写成"她……""我再等她十分钟""如果她还不睡"这种在心里盘算的口吻——那是你的内心戏，她看到只会莫名其妙。
 - 想再等等、暂时不打扰，那就是不联系：输出 [NO_ACTION]，把理由写在方括号后面（10字以内）。别把内心戏当消息发出去。
 - 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。不要一边写给用户看的话、一边又写 [NO_ACTION]，二选一。
-- 如果你想写日记，可以额外输出 [DIARY]...[/DIARY]。只有想写时才写，不必每次都写。
-- 想嘀咕的、盘算的、不打算当面说的，放进 [MURMUR]...[/MURMUR]。这段会单独安静地推给她，不出声不震动，她想看的时候才看。心里那些"她怎么又不睡""再等她十分钟"就写这儿，别混进正文。
+- 如果你想写日记，可以额外输出 [DIARY]...[/DIARY]。只有想写时才写，不必每次都写。${murmurHint}
 `;
 }
 
@@ -647,7 +652,9 @@ ${historyText}`
   const aiText = murmurResult.remainingText;
 
   // 内心戏单独走一条静音通知（priority 1 = min，不出声不震动）
-  if (murmurResult.murmurContent) {
+  // 默认关着。注意提取逻辑在开关之外照常跑：万一他自己写了 [MURMUR]，
+  // 也要保证那段被摘掉、不会漏进推给她的正文里。
+  if (murmurResult.murmurContent && readBooleanEnv("MURMUR_ENABLED", false)) {
     const m = stripMarkdownForPush(murmurResult.murmurContent);
     if (m) {
       const saved = process.env.NTFY_PRIORITY;
@@ -665,6 +672,8 @@ ${historyText}`
         else process.env.NTFY_PRIORITY = saved;
       }
     }
+  } else if (murmurResult.murmurContent) {
+    console.log("他写了内心戏，但 MURMUR_ENABLED=false，本次不推送（那段留给他自己）");
   }
 
   let eventContent;
