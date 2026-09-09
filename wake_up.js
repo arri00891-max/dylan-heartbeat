@@ -104,6 +104,19 @@ function stripMarkdownForPush(text) {
     .trim();
 }
 
+// 批注 2026-09-09：内心戏通道。他在"要不要找她"和"跟她说话"之间常常混着写，
+// 与其堵死，不如给一条正路：想嘀咕就放进 [MURMUR]...[/MURMUR]，
+// 单独推一条静音通知，她想看就看。正文照旧必须是第二人称的话。
+function extractMurmurFromResponse(text) {
+  const blocks = [];
+  const remainingText = String(text || "").replace(/\[MURMUR\]([\s\S]*?)\[\/MURMUR\]/gi, (_, content) => {
+    const m = String(content || "").trim();
+    if (m) blocks.push(m);
+    return "";
+  }).trim();
+  return { murmurContent: blocks.join("\n\n").trim(), remainingText };
+}
+
 function appendDiaryEntry(content) {
   if (!readBooleanEnv("DIARY_ENABLED", true)) {
     console.log("模型写了日记，但 DIARY_ENABLED=false，本次不保存");
@@ -452,6 +465,7 @@ ${diaryToday ? `\n${diaryToday}\n` : ""}
 - 想再等等、暂时不打扰，那就是不联系：输出 [NO_ACTION]，把理由写在方括号后面（10字以内）。别把内心戏当消息发出去。
 - 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。不要一边写给用户看的话、一边又写 [NO_ACTION]，二选一。
 - 如果你想写日记，可以额外输出 [DIARY]...[/DIARY]。只有想写时才写，不必每次都写。
+- 想嘀咕的、盘算的、不打算当面说的，放进 [MURMUR]...[/MURMUR]。这段会单独安静地推给她，不出声不震动，她想看的时候才看。心里那些"她怎么又不睡""再等她十分钟"就写这儿，别混进正文。
 `;
 }
 
@@ -556,25 +570,63 @@ ${historyText}`
     return;
   }
 
-  const response = await fetch(process.env.TARGET_API_URL, {
-    method: "POST",
-    // 批注 2026-08-10：上游只建连不结束时，旧循环永远不会安排下一次检查；
-    // 五分钟默认总超时只作兜底，可由 WAKE_UPSTREAM_TIMEOUT_MS 调整。
-    signal: AbortSignal.timeout(WAKE_UPSTREAM_TIMEOUT_MS),
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.TARGET_API_KEY}`
-    },
-    body: JSON.stringify({
-      model: process.env.MODEL_NAME,
-      messages: wakeMessages,
-      temperature: 0.8,
-      top_p: 0.95,
-      stream: false
-    })
-  });
+  // 批注 2026-09-09：原来一次请求不成就整轮静默放弃。14 天 46 次失败里
+  // 39 次是 503/524（上游没货 / 超时），每一次都等于他少一次想起她的机会。
+  // 改成按 WAKE_MODEL_FALLBACKS 依次重试。400 里只有安全过滤值得换家再试
+  // （不同分线路由到不同上游，安全策略不一样），其余 4xx 是我们自己的问题，重试没意义。
+  const wakeModels = [process.env.MODEL_NAME]
+    .concat(String(process.env.WAKE_MODEL_FALLBACKS || "").split(",").map(x => x.trim()))
+    .filter(Boolean)
+    .filter((m, i, a) => a.indexOf(m) === i);
 
-  const responseText = await response.text();
+  let response, responseText, usedModel;
+  for (let i = 0; i < wakeModels.length; i++) {
+    const model = wakeModels[i];
+    try {
+      response = await fetch(process.env.TARGET_API_URL, {
+        method: "POST",
+        // 批注 2026-08-10：上游只建连不结束时，旧循环永远不会安排下一次检查；
+        // 五分钟默认总超时只作兜底，可由 WAKE_UPSTREAM_TIMEOUT_MS 调整。
+        signal: AbortSignal.timeout(WAKE_UPSTREAM_TIMEOUT_MS),
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${process.env.TARGET_API_KEY}`
+        },
+        body: JSON.stringify({
+          model,
+          messages: wakeMessages,
+          temperature: 0.8,
+          top_p: 0.95,
+          stream: false
+        })
+      });
+      responseText = await response.text();
+    } catch (err) {
+      console.log(`[唤醒] ${model} 连不上（${err.name}），换下一个`);
+      response = null;
+      if (i === wakeModels.length - 1) throw err;
+      continue;
+    }
+
+    usedModel = model;
+    if (response.ok) {
+      if (i > 0) console.log(`[唤醒] 用备用模型 ${model} 成功（前 ${i} 个都没成）`);
+      break;
+    }
+
+    const retryable = response.status >= 500 || response.status === 429 || response.status === 524
+      || (response.status === 400 && /PROHIBITED|blocked/i.test(responseText));
+    const why = response.status === 400 ? "被安全过滤拦了" : `HTTP ${response.status}`;
+    if (retryable && i < wakeModels.length - 1) {
+      console.log(`[唤醒] ${model} ${why}，换下一个`);
+      continue;
+    }
+    break;
+  }
+  if (!response) throw new Error("所有唤醒模型都连不上");
+  console.log(`[唤醒] 实际使用模型：${usedModel}`);
+
+  
   let data;
   try {
     data = parseChatCompletionResponse(responseText, response.headers.get("content-type") || "");
@@ -591,7 +643,29 @@ ${historyText}`
 
   const diaryResult = extractDiaryFromResponse(rawAiText);
   const diarySaved = appendDiaryEntry(diaryResult.diaryContent);
-  const aiText = diaryResult.remainingText;
+  const murmurResult = extractMurmurFromResponse(diaryResult.remainingText);
+  const aiText = murmurResult.remainingText;
+
+  // 内心戏单独走一条静音通知（priority 1 = min，不出声不震动）
+  if (murmurResult.murmurContent) {
+    const m = stripMarkdownForPush(murmurResult.murmurContent);
+    if (m) {
+      const saved = process.env.NTFY_PRIORITY;
+      try {
+        process.env.NTFY_PRIORITY = "1";
+        await sendPushNotification({
+          title: "（他在心里嘀咕）",
+          body: m.length > 400 ? m.slice(0, 397) + "..." : m
+        });
+        console.log("已推送内心戏（静音）");
+      } catch (err) {
+        console.log("内心戏推送失败，不影响正文:", err.message);
+      } finally {
+        if (saved === undefined) delete process.env.NTFY_PRIORITY;
+        else process.env.NTFY_PRIORITY = saved;
+      }
+    }
+  }
 
   let eventContent;
 
