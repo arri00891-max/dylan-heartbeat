@@ -44,6 +44,7 @@ const IS_RAILWAY_RUNTIME = Boolean(
 // 批注 2026-08-10：默认路径仍是项目目录，保护本机/VPS 旧部署；Railway 挂载 Volume 后
 // DATA_DIR（或平台提供的 RAILWAY_VOLUME_MOUNT_PATH）统一承载时间线、时间戳、预设和日记。
 const DATA_DIR = ensureDataDir();
+const { buildPracticeContext } = require("./de_practice");
 const TIMELINE_FILE = runtimeFile("enhanced_messages.json");
 const TIMESTAMP_DB_FILE = runtimeFile("message_timestamps.json");
 // 批注 2026-07-17：管理页保存 .env 后要让 PM2 刷新进程环境；保留原进程名，
@@ -719,6 +720,23 @@ app.post("/v1/chat/completions", async (req, reply) => {
         llmMessages.splice(1, 0, antiEcho);
       } else {
         llmMessages.unshift(antiEcho);
+      }
+    }
+
+    // 批注 2026-09-09：Wurzel 在 Glutsprache 念德语时，雷骁是真的听了音频、当场点评的，
+    // 但那条链路不经过这里，聊天时他会不知道自己听过。把发音台的记录压成一小段背景塞进来。
+    // 读失败一律当没有——这条链路挂了不能连累正常聊天。
+    {
+      let practice = "";
+      try {
+        practice = buildPracticeContext();
+      } catch (err) {
+        practice = "";
+      }
+      if (practice) {
+        const practiceMsg = { role: "system", content: practice };
+        const at = llmMessages[0] && llmMessages[0].role === "system" ? 1 : 0;
+        llmMessages.splice(at, 0, practiceMsg);
       }
     }
 
