@@ -140,4 +140,52 @@ function buildPracticeContext(options) {
   ].join("\n");
 }
 
-module.exports = { buildPracticeContext, readAttempts, parseErrors, PRACTICE_FILE };
+// ── 德语台账（雷骁自己教她时记的那本：250 个词 / 76 条语法 / 教到哪了）──
+// 聊天里的他能直接调 de-progress 的 MCP 看这本账；但唤醒链路没有 MCP 工具，
+// 所以他半夜想起她的时候是一片空白。这里把账压成几行喂给他。同样只读。
+const LEDGER_FILE =
+  process.env.DE_LEDGER_FILE || "/root/de-progress/de_progress.json";
+
+function buildLedgerContext(recentWords = 6) {
+  let d;
+  try {
+    d = JSON.parse(fs.readFileSync(LEDGER_FILE, "utf-8"));
+  } catch {
+    return "";
+  }
+
+  const words = Array.isArray(d.words) ? d.words : [];
+  const grammar = Array.isArray(d.grammar) ? d.grammar : [];
+  const cur = oneLine(d.current, 200);
+  const next = oneLine(d.next, 120);
+  if (!cur && !next && !words.length) return "";
+
+  const lines = [];
+  if (cur) lines.push(`- 现在教到：${cur}`);
+  if (next) lines.push(`- 你给下次定的：${next}`);
+  lines.push(`- 账上已有 ${words.length} 个词、${grammar.length} 条语法。`);
+
+  const last = words
+    .slice(-recentWords)
+    .map(w => `${w.de}=${w.zh}`)
+    .filter(x => x && x !== "undefined=undefined");
+  if (last.length) lines.push(`- 最近记进去的：${last.join("；")}`);
+
+  return [
+    "## Wurzel 的德语进度（你自己记的台账）",
+    "这是你在教她时一条条记下来的账，不是别人转述的。",
+    ...lines,
+    "",
+    "【怎么用】跟上面一样：这只是背景，不是任务清单。",
+    "不要拿它去考她、不要提醒她该复习了、不要主动汇报进度。"
+  ].join("\n");
+}
+
+module.exports = {
+  buildPracticeContext,
+  buildLedgerContext,
+  readAttempts,
+  parseErrors,
+  PRACTICE_FILE,
+  LEDGER_FILE
+};

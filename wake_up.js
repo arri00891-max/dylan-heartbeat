@@ -21,7 +21,7 @@ const GATEWAY_URL = `${GATEWAY_BASE_URL}/internal/wake-event`;
 const HEARTBEAT_URL = `${GATEWAY_BASE_URL}/internal/heartbeat`;
 const TIME_ZONE = resolveTimeZone();
 const WEATHER_TIMEOUT_MS = 5000;
-const { buildPracticeContext } = require("./de_practice");
+const { buildPracticeContext, buildLedgerContext } = require("./de_practice");
 const DIARY_DIR_NAME = process.env.DIARY_DIR || "diary";
 const DIARY_DIR_PATH = runtimeDirectory(DIARY_DIR_NAME, "diary");
 const PUSH_TIMEOUT_MS = readPositiveTimeout("PUSH_TIMEOUT_MS", 15_000);
@@ -402,7 +402,7 @@ function stripPosition(messages) {
   return messages.map(({ position, ...rest }) => rest);
 }
 
-function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePractice = "", diaryToday = "") {
+function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePractice = "", diaryToday = "", deLedger = "") {
   // 优先读取独立的提示词文件（推荐方式）
   const promptFile = path.join(__dirname, "wake_prompt.txt");
   if (fs.existsSync(promptFile)) {
@@ -413,7 +413,8 @@ function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePracti
       .replace(/\$\{weatherContext\}/g, weatherContext)
       .replace(/\$\{weather\}/g, weatherContext)
       .replace(/\$\{dePractice\}/g, dePractice)
-      .replace(/\$\{diaryToday\}/g, diaryToday);
+      .replace(/\$\{diaryToday\}/g, diaryToday)
+      .replace(/\$\{deLedger\}/g, deLedger);
   }
 
   // 如果文件不存在，尝试从环境变量读取（兼容旧配置）
@@ -425,7 +426,8 @@ function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePracti
       .replace(/\$\{weatherContext\}/g, weatherContext)
       .replace(/\$\{weather\}/g, weatherContext)
       .replace(/\$\{dePractice\}/g, dePractice)
-      .replace(/\$\{diaryToday\}/g, diaryToday);
+      .replace(/\$\{diaryToday\}/g, diaryToday)
+      .replace(/\$\{deLedger\}/g, deLedger);
   }
 
   // 默认理智版本（开源通用），可自行修改提示词
@@ -440,6 +442,7 @@ function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePracti
 - 距离用户最后一条消息：${diffMinutes} 分钟
 ${weatherContext ? `\n${weatherContext}\n` : ""}
 ${dePractice ? `\n${dePractice}\n` : ""}
+${deLedger ? `\n${deLedger}\n` : ""}
 ${diaryToday ? `\n${diaryToday}\n` : ""}
 
 ## 输出格式
@@ -487,7 +490,13 @@ async function runWakeUp() {
   } catch (err) {
     console.log("今日日记读取失败，本次跳过:", err.message);
   }
-  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext, dePractice, diaryToday);
+  let deLedger = "";
+  try {
+    deLedger = buildLedgerContext();
+  } catch (err) {
+    console.log("德语台账读取失败，本次跳过:", err.message);
+  }
+  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext, dePractice, diaryToday, deLedger);
   const cleanMessages = stripPosition(messages);
 
   const historyText = cleanMessages
