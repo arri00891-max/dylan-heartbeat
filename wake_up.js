@@ -448,6 +448,8 @@ ${diaryToday ? `\n${diaryToday}\n` : ""}
 ## 输出格式
 - 如果想联系用户，直接写你想说的话。系统会自动打包成手机推送发送。可以是一句话，也可以第一行作为标题、第二行作为正文。
 - 推送显示在手机通知栏，是纯文本。不要用任何 markdown 符号：不要 ** 加粗、不要 ## 标题、不要 - 列表、不要反引号。要强调就靠断句和用词。
+- 你写的话是【直接发到她手机上】的，所以要用第二人称对她说话。绝对不要写成"她……""我再等她十分钟""如果她还不睡"这种在心里盘算的口吻——那是你的内心戏，她看到只会莫名其妙。
+- 想再等等、暂时不打扰，那就是不联系：输出 [NO_ACTION]，把理由写在方括号后面（10字以内）。别把内心戏当消息发出去。
 - 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。不要一边写给用户看的话、一边又写 [NO_ACTION]，二选一。
 - 如果你想写日记，可以额外输出 [DIARY]...[/DIARY]。只有想写时才写，不必每次都写。
 `;
@@ -646,8 +648,17 @@ ${historyText}`
       console.log("\n推送内容清洗后为空，本次不发送推送\n");
       eventContent = `（${getLocalTimeString()} 自动唤醒：本次未发送推送｜原因：推送内容为空）`;
     } else if (lines.length === 1) {
-      title = "来自AI";
-      body = lines[0].trim();
+      // 批注 2026-09-09：原来写死 "来自AI"。他一口气写成一整段时就掉进这个兜底，
+      // 通知栏上顶着"来自AI"很出戏。改成按第一句断：标题拿第一句，正文拿剩下的。
+      const one = lines[0].trim();
+      const cut = one.search(/[。！？!?]/);
+      if (cut > 0 && cut <= 22 && one.length > cut + 6) {
+        title = one.slice(0, cut + 1);
+        body = one.slice(cut + 1).trim();
+      } else {
+        title = process.env.AI_DISPLAY_NAME || "来自AI";
+        body = one;
+      }
     } else if (lines.length === 2) {
       title = lines[0].trim();
       body = lines[1].trim();
