@@ -70,6 +70,40 @@ function extractDiaryFromResponse(text) {
   };
 }
 
+// 批注 2026-09-09：每次唤醒都是全新请求，他看不到自己今天写过什么，
+// 所以每篇日记都从"现在是几点、风怎么样"重新交代一遍。把今天已写的喂回去。
+function readTodayDiary(maxChars = 1800) {
+  try {
+    const file = path.join(DIARY_DIR_PATH, `${getDiaryDateString()}.md`);
+    const text = fs.readFileSync(file, "utf-8").trim();
+    if (!text) return "";
+    // 只给最近的部分，别把一整天塞进去
+    const clipped = text.length > maxChars ? "…（更早的略）\n\n" + text.slice(-maxChars) : text;
+    return ["## 你今天已经写过的日记",
+            "下面是你自己今天写下的，按时间从早到晚。你是接着往下写，不是从头开始。",
+            "别再重新交代一遍时间、天气、偏头痛这些你已经写过的背景；",
+            "有变化就写变化，没变化就往前推进。",
+            "",
+            clipped].join("\n");
+  } catch {
+    return "";
+  }
+}
+
+// ntfy / Bark 的通知栏是纯文本，markdown 符号会原样显示成 **这样**。
+function stripMarkdownForPush(text) {
+  return String(text || "")
+    .replace(/\*\*\*(.+?)\*\*\*/g, "$1")
+    .replace(/\*\*(.+?)\*\*/g, "$1")
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1$2")
+    .replace(/`{1,3}([^`]*)`{1,3}/g, "$1")
+    .replace(/^#{1,6}\s*/gm, "")
+    .replace(/^\s*[-–—]\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/\*\*/g, "")
+    .trim();
+}
+
 function appendDiaryEntry(content) {
   if (!readBooleanEnv("DIARY_ENABLED", true)) {
     console.log("模型写了日记，但 DIARY_ENABLED=false，本次不保存");
@@ -368,7 +402,7 @@ function stripPosition(messages) {
   return messages.map(({ position, ...rest }) => rest);
 }
 
-function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePractice = "") {
+function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePractice = "", diaryToday = "") {
   // 优先读取独立的提示词文件（推荐方式）
   const promptFile = path.join(__dirname, "wake_prompt.txt");
   if (fs.existsSync(promptFile)) {
@@ -378,7 +412,8 @@ function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePracti
       .replace(/\$\{diffMinutes\}/g, diffMinutes)
       .replace(/\$\{weatherContext\}/g, weatherContext)
       .replace(/\$\{weather\}/g, weatherContext)
-      .replace(/\$\{dePractice\}/g, dePractice);
+      .replace(/\$\{dePractice\}/g, dePractice)
+      .replace(/\$\{diaryToday\}/g, diaryToday);
   }
 
   // 如果文件不存在，尝试从环境变量读取（兼容旧配置）
@@ -389,7 +424,8 @@ function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePracti
       .replace(/\$\{diffMinutes\}/g, diffMinutes)
       .replace(/\$\{weatherContext\}/g, weatherContext)
       .replace(/\$\{weather\}/g, weatherContext)
-      .replace(/\$\{dePractice\}/g, dePractice);
+      .replace(/\$\{dePractice\}/g, dePractice)
+      .replace(/\$\{diaryToday\}/g, diaryToday);
   }
 
   // 默认理智版本（开源通用），可自行修改提示词
@@ -404,10 +440,12 @@ function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePracti
 - 距离用户最后一条消息：${diffMinutes} 分钟
 ${weatherContext ? `\n${weatherContext}\n` : ""}
 ${dePractice ? `\n${dePractice}\n` : ""}
+${diaryToday ? `\n${diaryToday}\n` : ""}
 
 ## 输出格式
 - 如果想联系用户，直接写你想说的话。系统会自动打包成手机推送发送。可以是一句话，也可以第一行作为标题、第二行作为正文。
-- 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。
+- 推送显示在手机通知栏，是纯文本。不要用任何 markdown 符号：不要 ** 加粗、不要 ## 标题、不要 - 列表、不要反引号。要强调就靠断句和用词。
+- 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。不要一边写给用户看的话、一边又写 [NO_ACTION]，二选一。
 - 如果你想写日记，可以额外输出 [DIARY]...[/DIARY]。只有想写时才写，不必每次都写。
 `;
 }
@@ -443,7 +481,13 @@ async function runWakeUp() {
   } catch (err) {
     console.log("发音练习上下文读取失败，本次跳过:", err.message);
   }
-  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext, dePractice);
+  let diaryToday = "";
+  try {
+    diaryToday = readTodayDiary();
+  } catch (err) {
+    console.log("今日日记读取失败，本次跳过:", err.message);
+  }
+  const wakePrompt = buildWakePrompt(getChinaTimeString(), diffMinutes, weatherContext, dePractice, diaryToday);
   const cleanMessages = stripPosition(messages);
 
   const historyText = cleanMessages
@@ -546,8 +590,12 @@ ${historyText}`
       ? `（${getLocalTimeString()} 自动唤醒：本次未发送推送｜原因：只写日记）`
       : `（${getLocalTimeString()} 自动唤醒：本次未发送推送｜原因：模型空回复）`;
   // 判断 AI 是否明确要静默
-  } else if (aiText.match(/^\[NO_ACTION\]\s*(.{0,20})?/)) {
-    const noActionMatch = aiText.match(/^\[NO_ACTION\]\s*(.{0,20})?/);
+  // 批注 2026-09-09：原来只认开头的 [NO_ACTION]。gemini-3.1-pro-preview 会把它写在末尾，
+  // 于是判定落空、整段连标记一起推了出去。改成哪儿都认；
+  // 但如果去掉标记后还剩一大段话，那就是他真写了要给用户看的东西——剥掉标记照发。
+  } else if (/\[NO_ACTION\]/.test(aiText)
+             && aiText.replace(/\[NO_ACTION\]/g, "").replace(/^[\s，。,.：:]*原因[：:]?/, "").trim().length <= 24) {
+    const noActionMatch = aiText.match(/\[NO_ACTION\]\s*(.{0,20})?/);
     // AI 选择不发送推送
     console.log("\nAI 选择不发送推送\n");
     let reason = (noActionMatch[1] || "").trim();
@@ -575,6 +623,11 @@ ${historyText}`
     barkText = barkText
       .replace(/^标题[：:]\s*/gm, "")
       .replace(/^正文[：:]\s*/gm, "");
+
+    // 他有时会在正文里顺手带上 [NO_ACTION]（判定已放行，说明这确实是要发的话），剥掉别让用户看见
+    barkText = barkText.replace(/\[\/?NO_ACTION\]/g, "").trim();
+    // 通知栏是纯文本，markdown 会原样显示成 **这样**
+    barkText = stripMarkdownForPush(barkText);
 
     // 按行处理
     const lines = barkText.split("\n").filter(line => line.trim() !== "");
