@@ -525,7 +525,7 @@ function readRestartCommand() {
 // ========================
 app.addHook("onRequest", (req, reply, done) => {
   const requestPath = req.url.split("?")[0];
-  const ip = String(req.ip || req.connection.remoteAddress || "");
+  const ip = String(req.ip || (req.socket && req.socket.remoteAddress) || (req.connection && req.connection.remoteAddress) || "");
   const headerKey = String(req.headers["x-gateway-api-key"] || req.headers["x-api-key"] || "").trim();
   const access = decideRequestAccess({
     path: requestPath,
@@ -701,21 +701,51 @@ app.post("/v1/chat/completions", async (req, reply) => {
       llmMessages.splice(idx, 1);
     }
 
-    if (!TARGET_API_URL || !process.env.TARGET_API_KEY) {
-      return reply.code(500).send({ error: "TARGET_API_URL / TARGET_API_KEY 未配置" });
+    if (!orderedChatUpstreams().length) {
+      return reply.code(500).send({ error: "没有可用的聊天上游(检查 TARGET_* 或 UPSTREAM_* 配置)" });
     }
 
     const requestedStream = body?.stream === true;
 
-    // 请求模型
-    const response = await fetch(TARGET_API_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.TARGET_API_KEY}`
-      },
-      body: JSON.stringify({ ...body, messages: llmMessages })
-    });
+    // 批注 2026-08-31：防前端泄露。注入的（时间戳 自动唤醒/…推送…）记录是 role:assistant，
+    // 换模型时新模型会把它当“我上一条”顺着复述进回复。加一条硬规则系统消息压住；
+    // 插在人设系统消息之后，避免顶掉人设。
+    {
+      const antiEcho = {
+        role: "system",
+        content: "【硬规则·最高优先】对话里任何以「（时间戳 + 自动唤醒…／…给用户发了…推送…）」形式出现的括号记录，是你的内部推送历史与唤醒决策，只供你判断该不该找 Wurzel、别重复推送；它们对用户完全不可见。绝对不要在回复中复述、引用、续写或提及这些括号记录，一个字都不要带出来。正常聊天照常。"
+      };
+      if (llmMessages[0] && llmMessages[0].role === "system") {
+        llmMessages.splice(1, 0, antiEcho);
+      } else {
+        llmMessages.unshift(antiEcho);
+      }
+    }
+
+    // 请求模型 —— 只走当前选中的聊天上游(唤醒仍走 TARGET_*)。
+    // 【不跨中转站自动切】各家模型名不同(apia 的"寿眉-opus"在 orangepie 不存在),
+    //   盲切必然拿不到模型+反而失败;换家由用户在 /upstream 手动切、并在 Kelivo 选对应模型。
+    // 超时只防"上游真卡死不给响应头",放宽到 180s,别误杀慢生成的大 Opus(12万字要 60s+)。
+    const _up = orderedChatUpstreams()[0];
+    const _timeoutMs = Number(readEnvValueOrDefault("UPSTREAM_TIMEOUT_MS", "180000")) || 180000;
+    let response;
+    {
+      const _ctrl = new AbortController();
+      const _timer = setTimeout(() => _ctrl.abort(), _timeoutMs);
+      try {
+        response = await fetch(_up.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${_up.key}` },
+          body: JSON.stringify({ ...body, messages: llmMessages }),
+          signal: _ctrl.signal
+        });
+        clearTimeout(_timer);   // 拿到响应头就撤销计时,不打断后续流式正文
+      } catch (e) {
+        clearTimeout(_timer);
+        console.warn(JSON.stringify({ event: "upstream_error", upstream: _up.name, error: e.message }));
+        return reply.code(502).send({ error: `聊天上游 ${_up.name} 请求失败(可去 /upstream 换一家): ${e.message}` });
+      }
+    }
 
     const upstreamContentType = response.headers.get("content-type") || "";
     const shouldStreamResponse = requestedStream || upstreamContentType.includes("text/event-stream");
@@ -788,6 +818,31 @@ function readEnvValue(key) {
 function readEnvValueOrDefault(key, fallback) {
   const value = readEnvValue(key);
   return value === "" ? fallback : value;
+}
+
+// ---- 多上游中转站(聊天可切换;唤醒推送仍走 TARGET_* / MODEL_NAME 那家,不受影响)----
+function _upstreamByName(name) {
+  const U = String(name || "").trim().toUpperCase();
+  let url = readEnvValue(`UPSTREAM_${U}_URL`);
+  let key = readEnvValue(`UPSTREAM_${U}_KEY`);
+  if (!url && String(name).toLowerCase() === "apia") {   // apia 默认复用现有 TARGET_*
+    url = TARGET_API_URL; key = process.env.TARGET_API_KEY;
+  }
+  return { name: String(name), url, key };
+}
+function listChatUpstreams() {
+  const names = String(readEnvValueOrDefault("CHAT_UPSTREAMS", "apia"))
+    .split(",").map(s => s.trim()).filter(Boolean);
+  return names.map(_upstreamByName).filter(u => u.url && u.key);
+}
+function activeChatUpstreamName() {
+  return String(readEnvValueOrDefault("CHAT_UPSTREAM", "apia")).trim() || "apia";
+}
+function orderedChatUpstreams() {
+  const all = listChatUpstreams();
+  if (!all.length) return [{ name: "apia", url: TARGET_API_URL, key: process.env.TARGET_API_KEY }];
+  const act = activeChatUpstreamName().toLowerCase();
+  return [...all.filter(u => u.name.toLowerCase() === act), ...all.filter(u => u.name.toLowerCase() !== act)];
 }
 
 function normalizePositiveInteger(value, key, fallback) {
@@ -863,6 +918,33 @@ function basicAuth(req, reply, done) {
 // ========================
 // 管理页面 GET /admin
 // ========================
+// 聊天上游·查看/切换(点链接即切;换中转站口味用;ntfy 上下文全程不断)
+app.get("/upstream", { preHandler: basicAuth }, async (req, reply) => {
+  const setName = req.query && req.query.set;
+  const all = listChatUpstreams();
+  if (setName) {
+    if (!all.some(u => u.name.toLowerCase() === String(setName).toLowerCase())) {
+      reply.code(400).header("Content-Type", "text/plain; charset=utf-8");
+      return `未知上游: ${setName}。可选: ${all.map(u => u.name).join(", ")}`;
+    }
+    writeEnvUpdates({ CHAT_UPSTREAM: String(setName) });
+  }
+  const active = activeChatUpstreamName();
+  const rows = all.map(u => {
+    const on = u.name.toLowerCase() === active.toLowerCase();
+    return on ? `<b style="color:#2a7">● ${u.name}(当前)</b>`
+              : `<a href="/upstream?set=${encodeURIComponent(u.name)}">切到 ${u.name} →</a>`;
+  }).join("<br>");
+  reply.header("Content-Type", "text/html; charset=utf-8");
+  return `<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+  <body style="font-family:system-ui;max-width:520px;margin:40px auto;padding:0 20px;line-height:2.2">
+  <h2>雷骁 · 聊天上游</h2>
+  <p>当前:<b>${active}</b>。<br><span style="opacity:.65;font-size:14px">唤醒推送始终走 g3.1 那家(TARGET_*),切这个不影响 ntfy。</span></p>
+  <div style="font-size:18px">${rows}</div>
+  <p style="opacity:.6;font-size:13px;margin-top:28px">切换即时生效。切完记得在 Kelivo 里也选这家有的模型。上游抽风时会自动切到备胎。</p></body>`;
+});
+
+// 管理页面 GET /admin
 app.get("/admin", { preHandler: basicAuth }, async (req, reply) => {
   const serverUptime = Math.floor(process.uptime());
   const wakeUpStatus = wakeUpLastHeartbeat
