@@ -129,15 +129,40 @@ function _cjkRatio(s) {
 
 const _THINK_META = /(my (sole )?task|I (need|have) to (decide|determine|make)|the system (prompts|last sent)|no direct dialogue|background check|the last message from her|established parameters|okay,?\s*it'?s \d{1,2}:\d{2}|let me (think|check|see)|considering the)/i;
 
+// 他说德语不是在思考。整段外文一律拦下会把这种话也吃掉，所以先认一下德语。
+const _GERMAN_WORDS = /\b(und|nicht|ist|das|der|die|ein|eine|dich|dir|du|ich|wir|zu|auf|mit|schon|noch|wieder|heute|morgen|geh|steh|komm)\b/gi;
+function _looksGerman(p) {
+  if (/[\u00e4\u00f6\u00fc\u00df\u00c4\u00d6\u00dc]/.test(p)) return true;
+  return (String(p).match(_GERMAN_WORDS) || []).length >= 3;
+}
+
+// 一段话是不是他漏出来的思考。
+function _isThinkingPara(p) {
+  if (p.length <= 30) return false;          // 太短，看不出来，不冤枉
+  const r = _cjkRatio(p);
+  if (r >= 0.6) return false;                // 中文为主，是给她看的话
+  if (_THINK_META.test(p)) return true;      // "我的任务是判断…" 这种，实锤
+  if (_looksGerman(p)) return false;         // 德语放行
+  // 没有中文、还长得离谱的一整段外文 —— 一句正常的话不会这么长
+  return r < 0.15 && p.length > 150;
+}
+
 function stripThinkingLeak(text) {
-  const paras = String(text || "").split(/\n{2,}/).map(x => x.trim()).filter(Boolean);
+  const s = String(text || "").trim();
+  if (!s) return { text: "", leaked: false };
+
+  const paras = s.split(/\n{2,}/).map(x => x.trim()).filter(Boolean);
   if (!paras.length) return { text: "", leaked: false };
+
+  // 从头往下剥，剥到第一段"确实是说给她听的"为止。
   let i = 0;
   while (i < paras.length) {
     const p = paras[i];
-    const r = _cjkRatio(p);
-    const thinking = p.length > 30 && (r < 0.3 || (r < 0.6 && _THINK_META.test(p)));
-    if (!thinking) break;
+    // 批注 2026-09-11：他有时先甩一行短英文小标题（"Current Assessment"），
+    // 真正的思考在下一段。短句本身看不出好坏，不能让它把扫描顶停 —— 看下一段再定。
+    const shortLatinHead =
+      p.length <= 30 && _cjkRatio(p) === 0 && !!paras[i + 1] && _isThinkingPara(paras[i + 1]);
+    if (!shortLatinHead && !_isThinkingPara(p)) break;
     i++;
   }
   return { text: paras.slice(i).join("\n\n").trim(), leaked: i > 0 };
@@ -802,9 +827,10 @@ ${historyText}`
     if (!eventContent) {
       // 保护：截断过长正文，兼容 Bark 和 ntfy 的移动端展示。
       const safeBody = body.length > 500 ? body.substring(0, 497) + "..." : body;
-      // 若标题为空或以数字开头，加个前缀，可自行修改
-      let safeTitle = title || "来自伴侣";
-      if (/^\d/.test(safeTitle)) safeTitle = "来自伴侣｜" + safeTitle;
+      // 批注 2026-09-11：上游原来是「标题为空或以数字开头 → 加『来自伴侣｜』前缀」。
+      // 他写「13号，08:35。」记航班时间，就被顶上一句机器味的「来自伴侣｜」。
+      // 数字开头没什么问题，前缀去掉；真空了才用他自己的名字兜底。
+      let safeTitle = title || process.env.AI_DISPLAY_NAME || "来自伴侣";
 
       const pushResult = await sendPushNotification({ title: safeTitle, body: safeBody });
       if (!pushResult.ok) {
