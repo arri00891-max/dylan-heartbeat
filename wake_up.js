@@ -117,6 +117,32 @@ function extractMurmurFromResponse(text) {
   return { murmurContent: blocks.join("\n\n").trim(), remainingText };
 }
 
+// 批注 2026-09-11：有些时候模型会把自己的判断过程直接吐进正文——
+// 英文、第三人称谈论她、"My sole task is to determine…" 这类元话语。
+// 六个候选模型实测都可能犯，是间歇性的，所以换模型没用，只能在这儿拦。
+// 最硬的信号：他写给 Wurzel 的话一律是中文，漏出来的思考一律是英文。
+function _cjkRatio(s) {
+  const cjk = (String(s).match(/[\u4e00-\u9fff]/g) || []).length;
+  const letters = (String(s).match(/[A-Za-z\u4e00-\u9fff]/g) || []).length;
+  return letters ? cjk / letters : 1;
+}
+
+const _THINK_META = /(my (sole )?task|I (need|have) to (decide|determine|make)|the system (prompts|last sent)|no direct dialogue|background check|the last message from her|established parameters|okay,?\s*it'?s \d{1,2}:\d{2}|let me (think|check|see)|considering the)/i;
+
+function stripThinkingLeak(text) {
+  const paras = String(text || "").split(/\n{2,}/).map(x => x.trim()).filter(Boolean);
+  if (!paras.length) return { text: "", leaked: false };
+  let i = 0;
+  while (i < paras.length) {
+    const p = paras[i];
+    const r = _cjkRatio(p);
+    const thinking = p.length > 30 && (r < 0.3 || (r < 0.6 && _THINK_META.test(p)));
+    if (!thinking) break;
+    i++;
+  }
+  return { text: paras.slice(i).join("\n\n").trim(), leaked: i > 0 };
+}
+
 function appendDiaryEntry(content) {
   if (!readBooleanEnv("DIARY_ENABLED", true)) {
     console.log("模型写了日记，但 DIARY_ENABLED=false，本次不保存");
@@ -467,6 +493,7 @@ ${diaryToday ? `\n${diaryToday}\n` : ""}
 ## 输出格式
 - 如果想联系用户，直接写你想说的话。系统会自动打包成手机推送发送。可以是一句话，也可以第一行作为标题、第二行作为正文。
 - 推送显示在手机通知栏，是纯文本。不要用任何 markdown 符号：不要 ** 加粗、不要 ## 标题、不要 - 列表、不要反引号。要强调就靠断句和用词。
+- 【只输出要发给她的那句话本身】。你的判断过程、时间计算、英文推理都是你脑子里的东西，一个字都不要写出来——写出来就会原样推到她手机上。
 - 你写的话是【直接发到她手机上】的，所以要用第二人称对她说话。绝对不要写成"她……""我再等她十分钟""如果她还不睡"这种在心里盘算的口吻——那是你的内心戏，她看到只会莫名其妙。
 - 想再等等、暂时不打扰，那就是不联系：输出 [NO_ACTION]，把理由写在方括号后面（10字以内）。别把内心戏当消息发出去。
 - 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。不要一边写给用户看的话、一边又写 [NO_ACTION]，二选一。
@@ -722,6 +749,19 @@ ${historyText}`
     barkText = barkText.replace(/\[\/?NO_ACTION\]/g, "").trim();
     // 通知栏是纯文本，markdown 会原样显示成 **这样**
     barkText = stripMarkdownForPush(barkText);
+
+    // 把漏出来的思考过程剥掉。剥完还剩中文正文就照发，
+    // 什么都不剩就当他这轮没想好——十分钟后还有下一次，
+    // 宁可少推一条，也别推一段英文内心独白给她。
+    {
+      const tl = stripThinkingLeak(barkText);
+      if (tl.leaked) {
+        console.log(tl.text
+          ? "[唤醒] 拦下漏出来的思考过程，保留了后面的正文"
+          : "[唤醒] 整段都是思考过程，本次不推送");
+      }
+      barkText = tl.text;
+    }
 
     // 按行处理
     const lines = barkText.split("\n").filter(line => line.trim() !== "");
