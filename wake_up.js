@@ -513,11 +513,7 @@ function buildWakePrompt(currentTime, diffMinutes, weatherContext = "", dePracti
 ${weatherContext ? `\n${weatherContext}\n` : ""}
 ${dePractice ? `\n${dePractice}\n` : ""}
 ${deLedger ? `\n${deLedger}\n` : ""}
-${diaryToday ? `\n${diaryToday}\n` : ""}${(dePractice || deLedger || diaryToday) ? `
-【上面这些背景怎么用】
-它们是你已经知道的事，不是待办清单。她说过不喜欢被催，
-所以让它们留在背景里：她自己提起、或者你本来要说的话正好跟它有关时，才自然地带出来。
-` : ""}
+${diaryToday ? `\n${diaryToday}\n` : ""}
 ## 输出格式
 - 如果想联系用户，直接写你想说的话。系统会自动打包成手机推送发送。可以是一句话，也可以第一行作为标题、第二行作为正文。
 - 如果不想联系，只输出：[NO_ACTION]，可附带简短原因（10字以内）。
