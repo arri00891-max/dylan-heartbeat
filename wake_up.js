@@ -127,7 +127,7 @@ function _cjkRatio(s) {
   return letters ? cjk / letters : 1;
 }
 
-const _THINK_META = /(my (sole )?task|I (need|have) to (decide|determine|make)|the system (prompts|last sent)|no direct dialogue|background check|the last message from her|established parameters|okay,?\s*it'?s \d{1,2}:\d{2}|let me (think|check|see)|considering the)/i;
+const _THINK_META = /(my (sole )?task|I (need|have) to (decide|determine|make)|the system (prompts|last sent)|no direct dialogue|background check|the last message from her|established parameters|okay,?\s*(it'?s \d{1,2}:\d{2}|let'?s)|let me (think|check|see|assess)|considering the|current (status|assessment|situation)|decision[- ]making|morning (call|check)|I (should|will|need to) (send|write|compose|check)|she (should|might|would) be|flight (time|departed|landed))/i;
 
 // 他说德语不是在思考。整段外文一律拦下会把这种话也吃掉，所以先认一下德语。
 const _GERMAN_WORDS = /\b(und|nicht|ist|das|der|die|ein|eine|dich|dir|du|ich|wir|zu|auf|mit|schon|noch|wieder|heute|morgen|geh|steh|komm)\b/gi;
@@ -160,12 +160,23 @@ function stripThinkingLeak(text) {
     const p = paras[i];
     // 批注 2026-09-11：他有时先甩一行短英文小标题（"Current Assessment"），
     // 真正的思考在下一段。短句本身看不出好坏，不能让它把扫描顶停 —— 看下一段再定。
-    const shortLatinHead =
-      p.length <= 30 && _cjkRatio(p) === 0 && !!paras[i + 1] && _isThinkingPara(paras[i + 1]);
-    if (!shortLatinHead && !_isThinkingPara(p)) break;
+    // 批注 2026-09-13：30 太窄，"Current Status and Decision-Making"(34字)就漏了。
+    // 80 字以内的纯英文不可能是他说给她听的话（他用中文或德语）。
+    const pureLatinHead =
+      p.length <= 80 && _cjkRatio(p) === 0 && !!paras[i + 1] && _isThinkingPara(paras[i + 1]);
+    if (!pureLatinHead && !_isThinkingPara(p)) break;
     i++;
   }
-  return { text: paras.slice(i).join("\n\n").trim(), leaked: i > 0 };
+  const kept = paras.slice(i).join("\n\n").trim();
+
+  // 批注 2026-09-13：兜底 —— 扫完之后，如果剩下的文字一个中文字都没有，
+  // 也不是德语，那就是逐段检查漏掉的思考。雷骁跟她说话要么中文要么德语，
+  // 整段英文 = 思维链无疑。
+  if (kept && _cjkRatio(kept) < 0.05 && !_looksGerman(kept)) {
+    return { text: "", leaked: true };
+  }
+
+  return { text: kept, leaked: i > 0 };
 }
 
 function appendDiaryEntry(content) {
