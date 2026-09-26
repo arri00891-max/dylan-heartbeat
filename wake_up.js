@@ -734,6 +734,20 @@ ${historyText}`
     console.log("他写了内心戏，但 MURMUR_ENABLED=false，本次不推送（那段留给他自己）");
   }
 
+  // v4: Gemini 用 <!-- end_of_Subtext_thought/think --> 标记内部思考。
+  // 出现这种标记 = 整段是推理过程，不是给用户看的消息。
+  // 短的（"午睡中，不打扰"）直接当 [NO_ACTION]；长的剥注释保留正文。
+  if (aiText && /<!--\s*end_of_Subtext_think/i.test(aiText)) {
+    const _noComment = aiText.replace(/<!--[\s\S]*?-->/g, "").trim();
+    if (_noComment.length <= 40) {
+      aiText = _noComment ? `[NO_ACTION] ${_noComment}` : "";
+      console.log("[唤醒] Subtext 思考标记 + 短文本 → 不推送");
+    } else {
+      aiText = _noComment;
+      console.log("[唤醒] Subtext 思考标记已剥除，保留正文");
+    }
+  }
+
   let eventContent;
 
   if (!aiText) {
@@ -780,6 +794,8 @@ ${historyText}`
     barkText = barkText.replace(/\[\/?NO_ACTION\]/g, "").trim();
     // 通知栏是纯文本，markdown 会原样显示成 **这样**
     barkText = stripMarkdownForPush(barkText);
+    // v4 兜底：推送文本里不该出现 HTML 注释
+    barkText = barkText.replace(/<!--[\s\S]*?-->/g, "").trim();
 
     // 把漏出来的思考过程剥掉。剥完还剩中文正文就照发，
     // 什么都不剩就当他这轮没想好——十分钟后还有下一次，
