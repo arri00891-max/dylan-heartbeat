@@ -20,6 +20,121 @@ const {
 
 const DEFAULT_BODY_LIMIT_MB = 50;
 
+
+// ---- 聊天路径的思维链剥离 (2026-10-21) ----
+function _chatCjkRatio(s) {
+  const cjk = (String(s).match(/[一-鿿]/g) || []).length;
+  const letters = (String(s).match(/[A-Za-z一-鿿]/g) || []).length;
+  return letters ? cjk / letters : 1;
+}
+const _CHAT_GERMAN = /\b(und|nicht|ist|das|der|die|ein|eine|dich|dir|du|ich|wir|zu|auf|mit|schon|noch|wieder|heute|morgen|geh|steh|komm)\b/gi;
+function _chatLooksGerman(p) {
+  if (/[äöüßÄÖÜ]/.test(p)) return true;
+  return (String(p).match(_CHAT_GERMAN) || []).length >= 3;
+}
+function stripChatThinking(content) {
+  if (typeof content !== "string") return { text: content, stripped: false };
+  const s = content.trim();
+  if (!s) return { text: "", stripped: false };
+  if (/^thinking\s*\n/i.test(s)) {
+    // 2026-10-24: }] anchor — Gemini outputs }] to mark end-of-thinking
+    const bracketIdx = s.lastIndexOf('}]');
+    if (bracketIdx > 10) {
+      const afterBracket = s.substring(bracketIdx + 2);
+      // skip English meta-thinking after }], find first CJK char
+      const cjkM = afterBracket.match(/[\u4e00-\u9fff]/);
+      if (cjkM) {
+        const cjkPos = afterBracket.indexOf(cjkM[0]);
+        // back up to start of that line
+        const slice = afterBracket.substring(0, cjkPos);
+        const nl = slice.lastIndexOf('\n');
+        const rStart = nl >= 0 ? nl + 1 : cjkPos;
+        const kept = afterBracket.substring(rStart).trim();
+        if (kept.length > 20) {
+          const thk = s.substring(0, bracketIdx + 2 + rStart).trim();
+          console.log(JSON.stringify({ event: "chat_thinking_stripped_bracket", bracket_pos: bracketIdx, kept_length: kept.length }));
+          return { text: kept, thinking: thk, stripped: true };
+        }
+      }
+    }
+    const paras = s.split(/\n{2,}/).map(x => x.trim()).filter(Boolean);
+    let responseIdx = -1;
+    for (let i = 1; i < paras.length; i++) {
+      const p = paras[i];
+      const isThinkMeta =
+        /^(Thinking Process|Analyze|Assessment|Decision|Consider|Rule check|Progress|Schedule|Output|Response Plan|Final Response|Draft Response|Let me|I (need|should|will|must)|Plan:|Note:|Key |Status|Safety|Constraint)/i.test(p) ||
+        /^\d+\.\s+\*\*/.test(p);
+      if (isThinkMeta) continue;
+      if (_chatCjkRatio(p) > 0.4) { responseIdx = i; break; }
+      if (_chatLooksGerman(p)) { responseIdx = i; break; }
+      if (p.length < 30) continue;
+    }
+    if (responseIdx >= 0) {
+      const kept = paras.slice(responseIdx).join("\n\n").trim();
+      const thinkingText = paras.slice(0, responseIdx).join("\n\n").trim();
+      console.log(JSON.stringify({ event: "chat_thinking_stripped", thinking_paras: responseIdx, kept_length: kept.length }));
+      return { text: kept, thinking: thinkingText, stripped: true };
+    }
+    console.log(JSON.stringify({ event: "chat_thinking_stripped_all", original_length: s.length }));
+    return { text: "", thinking: s, stripped: true };
+  }
+  const paras2 = s.split(/\n{2,}/).map(x => x.trim()).filter(Boolean);
+  if (paras2.length > 0 && paras2.every(p => _chatCjkRatio(p) < 0.05 && !_chatLooksGerman(p) && p.length > 80)) {
+    console.log(JSON.stringify({ event: "chat_thinking_stripped_allenglish", original_length: s.length }));
+    return { text: "", thinking: s, stripped: true };
+  }
+  return { text: s, stripped: false };
+}
+// ---- /聊天思维链剥离 ----
+
+
+
+// ---- 幻觉推送日志剥离 (2026-10-22) ----
+const _HALLUCINATED_LOG = /[（(]\s*\d{4}-\d{2}-\d{2}\s+\d{1,2}:\d{2}[^）)]*(?:推送|ntfy|自动唤醒|未发送|发送了|唤醒)[^）)]*[）)]/g;
+function stripHallucinatedLogs(text) {
+  if (typeof text !== "string") return text;
+  const cleaned = text.replace(_HALLUCINATED_LOG, "").replace(/\n{3,}/g, "\n\n").trim();
+  if (cleaned !== text.trim()) {
+    console.log(JSON.stringify({ event: "hallucinated_logs_stripped", removed_chars: text.length - cleaned.length }));
+  }
+  return cleaned;
+}
+// ---- /幻觉推送日志剥离 ----
+
+
+// ---- 草稿重复剥离 (2026-10-24) ----
+// Gemini sometimes outputs draft + }] + meta-thinking + final response
+// without the thinking\n prefix, so stripChatThinking doesn't fire.
+// This catches the }] pattern independently and removes the draft copy.
+function stripDuplicateDraft(text) {
+  if (typeof text !== "string" || text.length < 100) return text;
+  const m = text.match(/\}\]\s*(Let's|Now I|OK|Got it|Clean|I will|Output|Response|only ONE)/i);
+  if (!m) return text;
+  const bracketStart = m.index;
+  const afterMeta = text.substring(bracketStart + m[0].length);
+  const cjkM = afterMeta.match(/[一-鿿]/);
+  if (!cjkM) return text;
+  const cjkPos = afterMeta.indexOf(cjkM[0]);
+  const slice = afterMeta.substring(0, cjkPos);
+  const nl = slice.lastIndexOf("\n");
+  const rStart = nl >= 0 ? nl + 1 : cjkPos;
+  const kept = afterMeta.substring(rStart).trim();
+  if (kept.length < 50) return text;
+  const beforeBracket = text.substring(0, bracketStart);
+  const segs = [];
+  for (let i = 0; i < Math.min(kept.length, 200); i += 40) {
+    const seg = kept.substring(i, i + 15);
+    if (seg.length >= 10) segs.push(seg);
+  }
+  const hits = segs.filter(s => beforeBracket.includes(s)).length;
+  if (segs.length > 0 && hits / segs.length >= 0.4) {
+    console.log(JSON.stringify({ event: "duplicate_draft_stripped", bracket_pos: bracketStart, kept_length: kept.length, seg_hits: hits + "/" + segs.length }));
+    return kept;
+  }
+  return text;
+}
+// ---- /草稿重复剥离 ----
+
 function readBodyLimitBytes() {
   const configured = Number(process.env.REQUEST_BODY_LIMIT_MB);
   const mb = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_BODY_LIMIT_MB;
@@ -771,6 +886,32 @@ app.post("/v1/chat/completions", async (req, reply) => {
     // 批注 2026-07-11：Kelivo 关闭 stream 时需要收到普通 JSON；只在请求或上游确认为 SSE 时才按流式直通。
     if (!shouldStreamResponse) {
       const responseText = await response.text();
+      // 2026-10-21: 剥离 Gemini thinking 模型泄漏的思维链
+      try {
+        const respData = JSON.parse(responseText);
+        const msg = respData?.choices?.[0]?.message;
+        if (msg && typeof msg.content === "string") {
+          msg.content = stripHallucinatedLogs(msg.content);
+          const tl = stripChatThinking(msg.content);
+          if (tl.stripped) {
+            msg.content = stripHallucinatedLogs(tl.text);
+            if (tl.thinking) msg.reasoning_content = tl.thinking;
+            return reply
+              .code(response.status)
+              .header("Content-Type", "application/json")
+              .send(JSON.stringify(respData));
+          }
+        }
+      } catch (_e) { /* 不是 JSON 或解析失败，原样透传 */ }
+      // 2026-10-24: catch }] duplicates even without thinking prefix
+      try {
+        const rd2 = JSON.parse(responseText);
+        const m2 = rd2?.choices?.[0]?.message;
+        if (m2 && typeof m2.content === "string") {
+          m2.content = stripDuplicateDraft(m2.content);
+          return reply.code(response.status).header("Content-Type", "application/json").send(JSON.stringify(rd2));
+        }
+      } catch (_e2) {}
       return reply
         .code(response.status)
         .header("Content-Type", upstreamContentType || "application/json")
@@ -781,19 +922,81 @@ app.post("/v1/chat/completions", async (req, reply) => {
       return reply.code(response.status).send({ error: "上游 API 没有返回可读取的响应体" });
     }
 
-    reply.raw.writeHead(response.status, {
-      "Content-Type": upstreamContentType || "text/event-stream",
-      "Cache-Control": "no-cache",
-      Connection: "keep-alive"
-    });
+    const isGeminiStream = /gemini/i.test(body?.model || "") && response.status === 200;
 
-    const reader = response.body.getReader();
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      reply.raw.write(value);
+    if (isGeminiStream) {
+      // 2026-10-24: buffer Gemini stream → strip thinking/hallucinated logs/duplicates → re-emit
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let fullContent = "";
+      let meta = null;
+      let buf = "";
+
+      // send SSE comments as heartbeat so Kelivo sees "typing"
+      const hb = setInterval(() => { try { reply.raw.write(": heartbeat\n\n"); } catch {} }, 4000);
+
+      reply.raw.writeHead(response.status, {
+        "Content-Type": upstreamContentType || "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive"
+      });
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const lines = buf.split("\n");
+          buf = lines.pop() || "";
+          for (const line of lines) {
+            if (!line.startsWith("data: ")) continue;
+            const payload = line.slice(6).trim();
+            if (payload === "[DONE]") continue;
+            try {
+              const obj = JSON.parse(payload);
+              if (!meta) meta = { id: obj.id, model: obj.model, created: obj.created };
+              const d = obj.choices?.[0]?.delta?.content;
+              if (d) fullContent += d;
+            } catch {}
+          }
+        }
+      } finally { clearInterval(hb); }
+
+      // apply stripping
+      fullContent = stripHallucinatedLogs(fullContent);
+      const tl = stripChatThinking(fullContent);
+      if (tl.stripped) fullContent = stripHallucinatedLogs(tl.text);
+      fullContent = stripDuplicateDraft(fullContent);
+
+      const cid = meta?.id || "chatcmpl-gw";
+      const cm = meta?.model || body.model;
+      const ct = meta?.created || 0;
+
+      if (tl.thinking) {
+        reply.raw.write("data: " + JSON.stringify({ id: cid, object: "chat.completion.chunk", created: ct, model: cm, choices: [{ index: 0, delta: { reasoning_content: tl.thinking }, finish_reason: null }] }) + "\n\n");
+      }
+      if (fullContent) {
+        reply.raw.write("data: " + JSON.stringify({ id: cid, object: "chat.completion.chunk", created: ct, model: cm, choices: [{ index: 0, delta: { content: fullContent }, finish_reason: null }] }) + "\n\n");
+      }
+      reply.raw.write("data: " + JSON.stringify({ id: cid, object: "chat.completion.chunk", created: ct, model: cm, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n");
+      reply.raw.write("data: [DONE]\n\n");
+      reply.raw.end();
+    } else {
+      // non-Gemini: passthrough
+      reply.raw.writeHead(response.status, {
+        "Content-Type": upstreamContentType || "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive"
+      });
+
+      const reader = response.body.getReader();
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        reply.raw.write(value);
+      }
+      reply.raw.end();
     }
-    reply.raw.end();
   } catch (err) {
     console.error(err);
     reply.code(500).send({ error: err.message });
