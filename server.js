@@ -135,6 +135,21 @@ function stripDuplicateDraft(text) {
 }
 // ---- /草稿重复剥离 ----
 
+
+// ---- 思维标记残留剥离 (2026-10-26) ----
+// Gemini leaks meta-thinking like: }] Let's output cleanly. or ]$ Let's double check...Clean!
+// Strip these regardless of bracket style.
+const _THINKING_MARKER = /[\]\}\)\$]{1,3}\s*(?:Let's|Now I|Got it|I will)[^一-鿿]*?(?:Clean!?|output[.!]?|ONCE!?|text[.!]?)\s*/gi;
+function stripThinkingMarkers(text) {
+  if (typeof text !== "string") return text;
+  const cleaned = text.replace(_THINKING_MARKER, "").replace(/\n{3,}/g, "\n\n");
+  if (cleaned !== text) {
+    console.log(JSON.stringify({ event: "thinking_marker_stripped", removed_chars: text.length - cleaned.length }));
+  }
+  return cleaned;
+}
+// ---- /思维标记残留剥离 ----
+
 function readBodyLimitBytes() {
   const configured = Number(process.env.REQUEST_BODY_LIMIT_MB);
   const mb = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_BODY_LIMIT_MB;
@@ -909,6 +924,7 @@ app.post("/v1/chat/completions", async (req, reply) => {
         const m2 = rd2?.choices?.[0]?.message;
         if (m2 && typeof m2.content === "string") {
           m2.content = stripDuplicateDraft(m2.content);
+          m2.content = stripThinkingMarkers(m2.content);
           return reply.code(response.status).header("Content-Type", "application/json").send(JSON.stringify(rd2));
         }
       } catch (_e2) {}
@@ -967,6 +983,7 @@ app.post("/v1/chat/completions", async (req, reply) => {
       const tl = stripChatThinking(fullContent);
       if (tl.stripped) fullContent = stripHallucinatedLogs(tl.text);
       fullContent = stripDuplicateDraft(fullContent);
+      fullContent = stripThinkingMarkers(fullContent);
 
       const cid = meta?.id || "chatcmpl-gw";
       const cm = meta?.model || body.model;
