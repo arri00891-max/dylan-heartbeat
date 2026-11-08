@@ -1,0 +1,14 @@
+const assert=require('node:assert/strict');
+const path=require('node:path');
+const modulePath=process.argv[2]||path.resolve(__dirname,'../wake_text_media.js');
+const {prepareWakeTextMessages}=require(modulePath);
+const input=[{role:'system',content:'Quoted data:image/png;base64,...'},{role:'user',content:'[AI] `data:image/png;base64,...`\n![example](DATA:IMAGE/jpeg;base64,... )\nhttps://example.com/image.png'},{role:'user',content:'Ordinary text'},{role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,abcd'}}]}];
+const original=JSON.stringify(input),out=prepareWakeTextMessages(input);
+assert.equal(JSON.stringify(input),original);
+assert.equal(out[0],input[0]);
+assert(out[1].content.includes('`data:image/png;base64,...`'));
+assert(out[1].content.includes('https://example.com/image.png'));
+assert(out[1].content.includes('data-example:IMAGE/jpeg;base64,...'));
+assert.equal(out[2],input[2]);assert.equal(out[3],input[3]);
+assert.deepEqual(prepareWakeTextMessages(out),out);
+console.log('PASS: Markdown placeholder neutralized in wake transcript; plain examples, original history, URLs and attachments preserved; idempotent');

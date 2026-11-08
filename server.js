@@ -875,6 +875,7 @@ app.post("/v1/chat/completions", async (req, reply) => {
     //   盲切必然拿不到模型+反而失败;换家由用户在 /upstream 手动切、并在 Kelivo 选对应模型。
     // 超时只防"上游真卡死不给响应头",放宽到 180s,别误杀慢生成的大 Opus(12万字要 60s+)。
     const _up = orderedChatUpstreams()[0];
+    const relayMessages = require("./placeholder_image_examples").prepareRelayMessages(llmMessages, _up.name, body.model);
     const _timeoutMs = Number(readEnvValueOrDefault("UPSTREAM_TIMEOUT_MS", "180000")) || 180000;
     let response;
     {
@@ -884,7 +885,7 @@ app.post("/v1/chat/completions", async (req, reply) => {
         response = await fetch(_up.url, {
           method: "POST",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${_up.key}` },
-          body: JSON.stringify({ ...body, messages: llmMessages }),
+          body: JSON.stringify({ ...body, messages: relayMessages }),
           signal: _ctrl.signal
         });
         clearTimeout(_timer);   // 拿到响应头就撤销计时,不打断后续流式正文

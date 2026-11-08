@@ -657,7 +657,7 @@ ${historyText}`
         },
         body: JSON.stringify({
           model,
-          messages: wakeMessages,
+          messages: require("./wake_text_media").prepareWakeTextMessages(wakeMessages),
           temperature: 0.8,
           top_p: 0.95,
           stream: false
