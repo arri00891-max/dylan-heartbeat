@@ -698,6 +698,13 @@ app.get("/v1/models", async (req, reply) => {
 app.post("/v1/chat/completions", async (req, reply) => {
   try {
     const body = req.body;
+    const sceneAbort = new AbortController();
+    reply.raw.on("close", () => { if (!reply.raw.writableEnded) sceneAbort.abort(); });
+    const sceneHook = require("./scene_hook.cjs");
+    const appendScene = sceneHook.createHook({
+      enabled: readBooleanEnv("SCENE_ILLUSTRATIONS_ENABLED", false),
+      url: readEnvValue("SCENE_SERVICE_URL"), token: readEnvValue("SCENE_SERVICE_TOKEN")
+    });
     // 批注 2026-07-15：公开部署时日志不能默认写入完整上下文；
     // 这里只保留请求摘要，避免 system prompt、记忆和聊天正文进入 pm2 日志。
     console.log(JSON.stringify({
@@ -730,6 +737,7 @@ app.post("/v1/chat/completions", async (req, reply) => {
     // Kelivo 发图时 content 常是数组。默认原样透传给视觉模型；
     // 如上游不支持图片，可设置 MULTIMODAL_MODE=text 退回文本占位。
     const llmMessages = kelivoMessages
+      .map(sceneHook.stripOwnIllustrations)
       .map(prepareMessageForLLM)
       .filter(Boolean);
 
@@ -912,6 +920,8 @@ app.post("/v1/chat/completions", async (req, reply) => {
           if (tl.stripped) {
             msg.content = stripHallucinatedLogs(tl.text);
             if (tl.thinking) msg.reasoning_content = tl.thinking;
+            if (response.ok && !msg.tool_calls?.length)
+              msg.content += await appendScene({ body, content: msg.content, signal: sceneAbort.signal });
             return reply
               .code(response.status)
               .header("Content-Type", "application/json")
@@ -926,6 +936,8 @@ app.post("/v1/chat/completions", async (req, reply) => {
         if (m2 && typeof m2.content === "string") {
           m2.content = stripDuplicateDraft(m2.content);
           m2.content = stripThinkingMarkers(m2.content);
+          if (response.ok && !m2.tool_calls?.length)
+            m2.content += await appendScene({ body, content: m2.content, signal: sceneAbort.signal });
           return reply.code(response.status).header("Content-Type", "application/json").send(JSON.stringify(rd2));
         }
       } catch (_e2) {}
@@ -996,6 +1008,11 @@ app.post("/v1/chat/completions", async (req, reply) => {
       if (fullContent) {
         reply.raw.write("data: " + JSON.stringify({ id: cid, object: "chat.completion.chunk", created: ct, model: cm, choices: [{ index: 0, delta: { content: fullContent }, finish_reason: null }] }) + "\n\n");
       }
+      const sceneHeartbeat = setInterval(() => { if (!reply.raw.destroyed) reply.raw.write(": scene-check\n\n"); }, 4000);
+      try {
+        const suffix = await appendScene({ body, content: fullContent, signal: sceneAbort.signal });
+        if (suffix && !reply.raw.destroyed) reply.raw.write("data: " + JSON.stringify({ id: cid, object: "chat.completion.chunk", created: ct, model: cm, choices: [{ index: 0, delta: { content: suffix }, finish_reason: null }] }) + "\n\n");
+      } finally { clearInterval(sceneHeartbeat); }
       reply.raw.write("data: " + JSON.stringify({ id: cid, object: "chat.completion.chunk", created: ct, model: cm, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] }) + "\n\n");
       reply.raw.write("data: [DONE]\n\n");
       reply.raw.end();
